@@ -1,7 +1,8 @@
 ﻿<#
     g3-vault-git-check.ps1
     ─────────────────────────────────────────────────────────────────────
-    用途：檢查 macro-media-vault 有沒有「寫了但沒落地」的檔案。
+    用途：檢查 macro-media-vault 有沒有「寫了但沒落地」的檔案，
+          以及有沒有殘留的 Git 鎖檔在靜默擋掉 commit。
 
     為什麼存在
       協議〈已知未解的問題〉第 9 條 v3.7 註：協議鏡像 2026-09-02 建立後
@@ -13,9 +14,16 @@
       untracked ＝ 沒有任何備份。
 
     用法
-      pwsh -File .\sop\g3-vault-git-check.ps1
+      powershell -ExecutionPolicy Bypass -File .\sop\g3-vault-git-check.ps1
       或在 vault 內：  .\sop\g3-vault-git-check.ps1
       指定路徑：      .\sop\g3-vault-git-check.ps1 -Vault 'D:\somewhere\macro-media-vault'
+
+      ⚠️ 不要用 pwsh —— 那是 PowerShell 7 的執行檔，這台機器上沒有裝。
+         本腳本是為 Windows PowerShell 5.1 寫的（見下方 OutputEncoding 那段註解）。
+         2026-12-17 實際踩到：原本這行寫 pwsh，直接 CommandNotFoundException。
+
+      ⚠️ 存檔時必須保留 UTF-8 BOM。 5.1 讀沒有 BOM 的 UTF-8 .ps1 會當成 CP950，
+         腳本裡的中文字串會整片變亂碼。
 
     離開碼：0 = 全通過；1 = 有未落地項目；2 = 環境錯誤（找不到 vault 或 git）
 #>
@@ -27,6 +35,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Windows PowerShell 5.1 讀外部程式（git）輸出時預設用 OEM 代碼頁（繁中為 CP950），
+# 而 git 吐的是 UTF-8 —— 不改這行，中文檔名會變成亂碼。
+# 用完在 finally 還原，避免污染呼叫端的 session。
 $__oldOutEnc = [Console]::OutputEncoding
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
@@ -63,6 +74,45 @@ try {
     }
 
     $problems = 0
+
+    # ── 0. 殘留的 Git 鎖檔 ────────────────────────────────────────────
+    #    放在最前面，因為一個殘留的 lock 會讓底下每一項檢查的結論失去意義：
+    #    工作區看起來「有未提交的東西」，但那不是你忘了 commit，是 git 根本動不了。
+    #    2026-09-04 實際發生：index.lock 與 HEAD.lock 各一個，
+    #    靜默擋掉所有 git add／commit 共 26 天，期間無任何提示。
+    Write-Head '0. 殘留的 Git 鎖檔'
+
+    $gitProc = @(Get-Process git,git-lfs -ErrorAction SilentlyContinue)
+    $lockDir = Join-Path $Vault '.git'
+    $locks = @()
+    if (Test-Path -LiteralPath $lockDir) {
+        $locks = @(Get-ChildItem -LiteralPath $lockDir -Recurse -Filter '*.lock' -File -Force -ErrorAction SilentlyContinue)
+    }
+
+    if ($locks.Count -eq 0) {
+        Write-OK '沒有任何 .lock 殘留。'
+    }
+    else {
+        foreach ($l in $locks) {
+            $ageH = [math]::Round(((Get-Date) - $l.LastWriteTime).TotalHours, 1)
+            $rel  = $l.FullName.Substring($Vault.Length).TrimStart('\','/').Replace('\','/')
+            if ($gitProc.Count -gt 0) {
+                Write-Warn ("{0}（{1} 小時前）——目前有 {2} 個 git 程序在跑，可能是正常的，先不要刪。" -f $rel, $ageH, $gitProc.Count)
+            }
+            elseif ($ageH -ge 1) {
+                Write-Bad ("{0}（{1} 小時前，且無 git 程序在跑）——殘留鎖，它會靜默擋掉 git add／commit。" -f $rel, $ageH)
+                $problems += 1
+            }
+            else {
+                Write-Warn ("{0}（{1} 小時前）——可能是剛剛的操作留下的，稍後再看一次。" -f $rel, $ageH)
+            }
+        }
+        if ($gitProc.Count -eq 0 -and @($locks | Where-Object { ((Get-Date) - $_.LastWriteTime).TotalHours -ge 1 }).Count -gt 0) {
+            Write-Host '' 
+            Write-Host '  怎麼處理：先確認沒有 git 程序在跑（上面已檢查），再刪掉該檔，然後 git status 確認索引沒壞。' -ForegroundColor Yellow
+            Write-Host "  Remove-Item '<上面那個路徑>' -Force" -ForegroundColor Yellow
+        }
+    }
 
     # ── 1. 未追蹤與未提交 ─────────────────────────────────────────────
     Write-Head '1. 工作區狀態（untracked／modified／staged）'
